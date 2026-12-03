@@ -7,5 +7,6 @@
   "blacklist_title_prefixes": ["[Draft]"],
   "blacklist_title_suffixes": [],
   "blacklist_page_ids": [],
+  "blacklist_toggle_prefixes": ["Trash_"],
   "excluded_block_types": []
 }

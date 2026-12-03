@@ -19,8 +19,8 @@
    - 遞迴解析 Notion 父子頁面關係。
    - 在 Open WebUI Knowledge Base 中自動建立對應的多層目錄（Knowledge Directory），保持文件組織一致。
 3. **高品質 Markdown 編譯**
-   - 完整支援標題、段落、清單、待辦清單、引文、代碼區塊、表格、Callout 及 Synced Block（同步區塊）。
-   - 支援黑名單過濾規則（標題前綴如 `[Draft]`、特定 Page ID 或 Block 類型）。
+   - 完整支援標題、摺疊標題 (Toggle Heading)、段落、清單、待辦清單、引文、代碼區塊、表格、多欄排版、Callout 及 Synced Block（同步區塊跨頁 `content_hash` 自動追蹤與快取）。
+   - 支援黑名單過濾規則（標題前綴如 `[Draft]`、廢稿摺疊區塊前綴如 `Trash_`、特定 Page ID 或 Block 類型）。
 4. **穩健的網路請求與重試機制**
    - 內建指數退避重試（Exponential Backoff）與 HTTP 429 `Retry-After` 自動等待處理。
    - 支援 `--dry-run` 模擬演練，不更動遠端資料。
@@ -52,6 +52,7 @@ cp config.example.json config.json
   "blacklist_title_prefixes": ["[Draft]"],
   "blacklist_title_suffixes": [],
   "blacklist_page_ids": [],
+  "blacklist_toggle_prefixes": ["Trash_"],
   "excluded_block_types": []
 }
 ```

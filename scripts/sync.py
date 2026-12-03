@@ -14,6 +14,7 @@ import uuid
 import argparse
 import logging
 import dataclasses
+import hashlib
 from typing import Dict, List, Any, Optional, Tuple
 
 # ponytail: Stdlib-only Notion -> Open WebUI incremental sync. Zero external dependencies.
@@ -47,6 +48,7 @@ class Config:
     blacklist_title_prefixes: List[str] = dataclasses.field(default_factory=list)
     blacklist_title_suffixes: List[str] = dataclasses.field(default_factory=list)
     blacklist_page_ids: List[str] = dataclasses.field(default_factory=list)
+    blacklist_toggle_prefixes: List[str] = dataclasses.field(default_factory=lambda: ["Trash_"])
     excluded_block_types: List[str] = dataclasses.field(default_factory=list)
 
     def __post_init__(self):
@@ -72,6 +74,7 @@ def load_config() -> Config:
             "blacklist_title_prefixes": ["[Draft]", "TEMP_"],
             "blacklist_title_suffixes": [],
             "blacklist_page_ids": [],
+            "blacklist_toggle_prefixes": ["Trash_"],
             "excluded_block_types": []
         }
     known = {f.name for f in dataclasses.fields(Config)}
@@ -261,17 +264,153 @@ def query_database_pages(db_id: str, api_key: str) -> List[str]:
             break
     return page_ids
 
-def scan_blocks_for_children(block_id: str, api_key: str) -> List[dict]:
+def is_toggle_block(block: dict) -> bool:
+    btype = block.get("type")
+    if btype == "toggle" or (btype and btype.startswith("toggle_heading_")):
+        return True
+    if btype in ("heading_1", "heading_2", "heading_3"):
+        return bool((block.get(btype) or {}).get("is_toggleable"))
+    return False
+
+def get_block_plain_text(block: dict) -> str:
+    btype = block.get("type")
+    if not btype:
+        return ""
+    rich_texts = (block.get(btype) or {}).get("rich_text", [])
+    if not isinstance(rich_texts, list):
+        return ""
+    return "".join(
+        (t.get("plain_text") or (t.get("text") or {}).get("content", ""))
+        for t in rich_texts if isinstance(t, dict)
+    ).strip()
+
+def is_blacklisted_toggle(block: dict, toggle_prefixes: Optional[List[str]]) -> bool:
+    if not toggle_prefixes or not is_toggle_block(block):
+        return False
+    title = get_block_plain_text(block)
+    return any(title.startswith(prefix) for prefix in toggle_prefixes if prefix)
+
+def is_excluded_block(block: dict, excluded_types: List[str], toggle_prefixes: Optional[List[str]] = None) -> bool:
+    btype = block.get("type")
+    if not btype or btype in excluded_types:
+        return True
+    if "toggle_heading" in excluded_types and btype in ("heading_1", "heading_2", "heading_3"):
+        if (block.get(btype) or {}).get("is_toggleable"):
+            return True
+    if is_blacklisted_toggle(block, toggle_prefixes):
+        return True
+    return False
+
+class SyncedBlockCache:
+    """
+    ponytail: Per-run thread-safe singleflight cache for synced_block target_id -> children.
+    Avoids duplicate Notion API fetches when chapter pages and compilation pages share synced blocks.
+    Ceiling: Unbounded per-run dict in RAM; upgrade path: bounded LRU if >10k distinct synced blocks.
+    """
+    def __init__(self, fetch_fn=fetch_block_children):
+        self._lock = threading.Lock()
+        self._data: Dict[str, Tuple[Optional[List[dict]], Optional[int]]] = {}
+        self._events: Dict[str, threading.Event] = {}
+        self._fetch_fn = fetch_fn
+
+    def get_children(self, target_id: str, api_key: str) -> Tuple[Optional[List[dict]], Optional[int]]:
+        key = target_id.replace("-", "")
+        with self._lock:
+            if key in self._data:
+                return self._data[key]
+            evt = self._events.get(key)
+            if evt is None:
+                evt = threading.Event()
+                self._events[key] = evt
+                is_leader = True
+            else:
+                is_leader = False
+
+        if not is_leader:
+            evt.wait()
+            with self._lock:
+                if key in self._data:
+                    return self._data[key]
+            # Leader failed with transient error; let caller retry directly
+            return self.get_children(target_id, api_key)
+
+        try:
+            children = self._fetch_fn(target_id, api_key)
+            res = (children, None)
+            with self._lock:
+                self._data[key] = res
+                self._events.pop(key, None)
+            evt.set()
+            return res
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 404):
+                log.warning(f"[SyncedBlock] Access denied or missing ({e.code}) for target {target_id}")
+                res = (None, e.code)
+                with self._lock:
+                    self._data[key] = res
+                    self._events.pop(key, None)
+                evt.set()
+                return res
+            with self._lock:
+                self._events.pop(key, None)
+            evt.set()
+            raise
+        except Exception:
+            with self._lock:
+                self._events.pop(key, None)
+            evt.set()
+            raise
+
+def _scan_block_list(
+    blocks: List[dict],
+    api_key: str,
+    excluded_types: List[str],
+    toggle_prefixes: List[str]
+) -> Tuple[List[dict], bool]:
     discovered = []
-    blocks = fetch_block_children(block_id, api_key)
+    has_synced = False
     for b in blocks:
+        if is_excluded_block(b, excluded_types, toggle_prefixes):
+            continue
         btype = b.get("type")
-        if btype == "child_page":
+        if btype == "synced_block":
+            has_synced = True
+        elif btype == "child_page":
             discovered.append({"type": "page", "id": b.get("id")})
         elif btype == "child_database":
             discovered.append({"type": "database", "id": b.get("id")})
-        elif b.get("has_children") and btype not in ("synced_block", "child_page", "child_database"):
-            discovered.extend(scan_blocks_for_children(b.get("id"), api_key))
+        elif b.get("has_children") and btype != "table":
+            sub_blocks = fetch_block_children(b.get("id"), api_key)
+            sub_disc, sub_synced = _scan_block_list(sub_blocks, api_key, excluded_types, toggle_prefixes)
+            discovered.extend(sub_disc)
+            if sub_synced:
+                has_synced = True
+    return discovered, has_synced
+
+def inspect_page_blocks(
+    block_id: str,
+    api_key: str,
+    excluded_types: Optional[List[str]] = None,
+    toggle_prefixes: Optional[List[str]] = None
+) -> Tuple[List[dict], List[dict], bool]:
+    # ponytail: Keep top_blocks in memory from Phase 1 so Phase 3 skips re-fetching top-level page blocks.
+    # Ceiling: O(pages * top_blocks) RAM; upgrade path: drop top_blocks cache if >10k pages.
+    top_blocks = fetch_block_children(block_id, api_key)
+    discovered, has_synced = _scan_block_list(
+        top_blocks,
+        api_key,
+        excluded_types or [],
+        toggle_prefixes if toggle_prefixes is not None else ["Trash_"]
+    )
+    return top_blocks, discovered, has_synced
+
+def scan_blocks_for_children(
+    block_id: str,
+    api_key: str,
+    excluded_types: Optional[List[str]] = None,
+    toggle_prefixes: Optional[List[str]] = None
+) -> List[dict]:
+    _, discovered, _ = inspect_page_blocks(block_id, api_key, excluded_types, toggle_prefixes)
     return discovered
 
 # --- Markdown Renderer ---
@@ -396,37 +535,75 @@ def page_properties_to_md(page: dict) -> str:
         return "\n".join(md_lines) + "\n\n---\n\n"
     return ""
 
-def block_to_md(block: dict, api_key: str, excluded_types: List[str], depth: int = 0, numbered_index: int = 1) -> str:
+def block_to_md(
+    block: dict,
+    api_key: str,
+    excluded_types: List[str],
+    depth: int = 0,
+    numbered_index: int = 1,
+    toggle_prefixes: Optional[List[str]] = None,
+    synced_cache: Optional[SyncedBlockCache] = None,
+    seen_synced_ids: Optional[set] = None
+) -> str:
     btype = block.get("type")
-    if not btype or btype in excluded_types:
+    if is_excluded_block(block, excluded_types, toggle_prefixes):
         return ""
     
     # Handle Synced Block
     if btype == "synced_block":
         synced_info = block.get("synced_block") or {}
         synced_from = synced_info.get("synced_from")
-        target_id = None
         if isinstance(synced_from, dict) and synced_from.get("block_id"):
             target_id = synced_from.get("block_id")
         else:
             target_id = block.get("id")
 
-        children = []
-        if target_id:
+        if not target_id:
+            return ""
+
+        norm_target = target_id.replace("-", "")
+        visited = set(seen_synced_ids) if seen_synced_ids else set()
+        if norm_target in visited:
+            return ""
+        visited.add(norm_target)
+
+        if synced_cache is not None:
+            children, err_code = synced_cache.get_children(target_id, api_key)
+        else:
             try:
-                children = fetch_block_children(target_id, api_key)
-            except Exception as e:
-                log.warning(f"[SyncedBlock] Fetch target {target_id} failed: {e}")
-                if target_id != block.get("id"):
-                    try:
-                        children = fetch_block_children(block.get("id"), api_key)
-                    except Exception:
-                        pass
-        return blocks_to_md(children, api_key, excluded_types, depth)
+                children, err_code = fetch_block_children(target_id, api_key), None
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 404):
+                    children, err_code = None, e.code
+                else:
+                    raise
+
+        if err_code in (403, 404):
+            indent = "  " * depth
+            return f"{indent}> ⚠️ **[同步區塊讀取失敗 (HTTP {err_code})：來源區塊已刪除或未授權 Notion 權限 (`{target_id}`)]**\n\n"
+
+        return blocks_to_md(
+            children or [],
+            api_key,
+            excluded_types,
+            depth,
+            toggle_prefixes=toggle_prefixes,
+            synced_cache=synced_cache,
+            seen_synced_ids=visited
+        )
 
     content = block.get(btype, {})
     indent = "  " * depth
     md = ""
+
+    if btype in ("column_list", "column"):
+        if block.get("has_children"):
+            children = fetch_block_children(block.get("id"), api_key)
+            return blocks_to_md(
+                children, api_key, excluded_types, depth,
+                toggle_prefixes=toggle_prefixes, synced_cache=synced_cache, seen_synced_ids=seen_synced_ids
+            )
+        return ""
 
     if btype == "paragraph":
         text = rich_text_to_md(content.get("rich_text", []))
@@ -439,12 +616,16 @@ def block_to_md(block: dict, api_key: str, excluded_types: List[str], depth: int
         level = "#" * level_num
         text = rich_text_to_md(content.get("rich_text", []))
         heading_line = f"{level} {text}"
+        is_toggle_h = btype.startswith("toggle_heading_") or bool(content.get("is_toggleable"))
         
-        if btype.startswith("toggle_heading_"):
+        if is_toggle_h:
             children_md = ""
             if block.get("has_children"):
                 children = fetch_block_children(block.get("id"), api_key)
-                children_md = blocks_to_md(children, api_key, excluded_types, depth)
+                children_md = blocks_to_md(
+                    children, api_key, excluded_types, depth,
+                    toggle_prefixes=toggle_prefixes, synced_cache=synced_cache, seen_synced_ids=seen_synced_ids
+                )
             md = f"<details><summary>{heading_line}</summary>\n\n{children_md}\n</details>\n\n"
         else:
             md = f"{heading_line}\n\n"
@@ -467,7 +648,10 @@ def block_to_md(block: dict, api_key: str, excluded_types: List[str], depth: int
         text = rich_text_to_md(content.get("rich_text", []))
         if block.get("has_children"):
             children = fetch_block_children(block.get("id"), api_key)
-            child_md = blocks_to_md(children, api_key, excluded_types, depth)
+            child_md = blocks_to_md(
+                children, api_key, excluded_types, depth,
+                toggle_prefixes=toggle_prefixes, synced_cache=synced_cache, seen_synced_ids=seen_synced_ids
+            )
             full_text = f"{text}\n\n{child_md}".strip()
             lines = full_text.split("\n")
             quoted = "\n".join([f"> {line}" if line.strip() else ">" for line in lines])
@@ -486,7 +670,10 @@ def block_to_md(block: dict, api_key: str, excluded_types: List[str], depth: int
         callout_body = f"{icon_str}{text}".strip()
         if block.get("has_children"):
             children = fetch_block_children(block.get("id"), api_key)
-            child_md = blocks_to_md(children, api_key, excluded_types, depth)
+            child_md = blocks_to_md(
+                children, api_key, excluded_types, depth,
+                toggle_prefixes=toggle_prefixes, synced_cache=synced_cache, seen_synced_ids=seen_synced_ids
+            )
             callout_body = f"{callout_body}\n\n{child_md}".strip()
 
         lines = callout_body.split("\n")
@@ -497,7 +684,10 @@ def block_to_md(block: dict, api_key: str, excluded_types: List[str], depth: int
         children_md = ""
         if block.get("has_children"):
             children = fetch_block_children(block.get("id"), api_key)
-            children_md = blocks_to_md(children, api_key, excluded_types, depth)
+            children_md = blocks_to_md(
+                children, api_key, excluded_types, depth,
+                toggle_prefixes=toggle_prefixes, synced_cache=synced_cache, seen_synced_ids=seen_synced_ids
+            )
         md = f"<details><summary>{summary}</summary>\n\n{children_md}\n</details>\n\n"
     elif btype == "equation":
         expr = content.get("expression", "")
@@ -552,14 +742,25 @@ def block_to_md(block: dict, api_key: str, excluded_types: List[str], depth: int
                 rows.append("| " + " | ".join(["---"] * len(cells)) + " |")
         md = "\n".join(rows) + "\n\n"
 
-    if block.get("has_children") and btype in ("bulleted_list_item", "numbered_list_item", "to_do"):
+    if block.get("has_children") and btype in ("paragraph", "bulleted_list_item", "numbered_list_item", "to_do"):
         children = fetch_block_children(block.get("id"), api_key)
-        child_md = blocks_to_md(children, api_key, excluded_types, depth + 1)
+        child_md = blocks_to_md(
+            children, api_key, excluded_types, depth + 1,
+            toggle_prefixes=toggle_prefixes, synced_cache=synced_cache, seen_synced_ids=seen_synced_ids
+        )
         md += child_md
 
     return md
 
-def blocks_to_md(blocks: List[dict], api_key: str, excluded_types: List[str], depth: int = 0) -> str:
+def blocks_to_md(
+    blocks: List[dict],
+    api_key: str,
+    excluded_types: List[str],
+    depth: int = 0,
+    toggle_prefixes: Optional[List[str]] = None,
+    synced_cache: Optional[SyncedBlockCache] = None,
+    seen_synced_ids: Optional[set] = None
+) -> str:
     res = []
     numbered_index = 0
     for b in blocks:
@@ -568,7 +769,15 @@ def blocks_to_md(blocks: List[dict], api_key: str, excluded_types: List[str], de
             numbered_index += 1
         else:
             numbered_index = 0
-        res.append(block_to_md(b, api_key, excluded_types, depth, numbered_index=numbered_index))
+        res.append(
+            block_to_md(
+                b, api_key, excluded_types, depth,
+                numbered_index=numbered_index,
+                toggle_prefixes=toggle_prefixes,
+                synced_cache=synced_cache,
+                seen_synced_ids=seen_synced_ids
+            )
+        )
     return "".join(res)
 
 def get_page_title(page: dict) -> str:
@@ -577,7 +786,8 @@ def get_page_title(page: dict) -> str:
         if p.get("type") == "title":
             title_objs = p.get("title", [])
             if title_objs:
-                return title_objs[0].get("plain_text", "Untitled")
+                full = "".join(t.get("plain_text", "") for t in title_objs).strip()
+                return full or "Untitled"
     return "Untitled"
 
 # --- Notion Recursive Traversal ---
@@ -615,7 +825,12 @@ def traverse_notion_tree(
     current_path = f"{parent_path} > {clean_title}" if parent_path else clean_title
 
     last_edited = page.get("last_edited_time", "")
-    children_items = scan_blocks_for_children(page_id_clean, api_key)
+    top_blocks, children_items, has_synced_blocks = inspect_page_blocks(
+        page_id_clean,
+        api_key,
+        excluded_types=config.excluded_block_types,
+        toggle_prefixes=config.blacklist_toggle_prefixes
+    )
     has_children = len(children_items) > 0
 
     discovered_pages[page_id_clean] = {
@@ -626,6 +841,8 @@ def traverse_notion_tree(
         "last_edited_time": last_edited,
         "parent_page_id": parent_page_id,
         "has_children": has_children,
+        "has_synced_blocks": has_synced_blocks,
+        "top_blocks": top_blocks,
         "page_obj": page
     }
 
@@ -712,22 +929,39 @@ def openwebui_upload_file(base_url: str, api_key: str, filename: str, content: s
     
     res = openwebui_request(url, api_key, method="POST", data_bytes=body.getvalue(), content_type=f"multipart/form-data; boundary={boundary}")
     file_id = res.get("id", "")
-    if file_id:
+    if file_id and not _is_owui_file_processed(res):
         openwebui_wait_for_file_processing(base_url, api_key, file_id)
     return file_id
 
-def openwebui_wait_for_file_processing(base_url: str, api_key: str, file_id: str, max_retries: int = 10):
-    # Wait for Open WebUI background text extraction/indexing to finish before attaching to KB
+def _is_owui_file_processed(res: Any) -> bool:
+    if not isinstance(res, dict):
+        return False
+    top_status = res.get("status")
+    if top_status in ("pending", "processing"):
+        return False
+    data = res.get("data")
+    if isinstance(data, dict) and data:
+        d_status = data.get("status")
+        if d_status in ("pending", "processing"):
+            return False
+        if d_status in ("failed", "error"):
+            raise RuntimeError(f"Open WebUI file extraction failed: {data}")
+        if "content" in data or d_status in ("completed", "success", True, "ok"):
+            return True
+    return top_status in ("completed", "success", True, "ok")
+
+def openwebui_wait_for_file_processing(base_url: str, api_key: str, file_id: str, max_retries: int = 60):
+    # Wait up to ~30s for Open WebUI background text extraction to populate file.data before attaching to KB
     for _ in range(max_retries):
         try:
             res = openwebui_request(f"{base_url}/api/v1/files/{file_id}", api_key, method="GET", ignore_errors=True)
-            status = res.get("status") if isinstance(res, dict) else ""
-            if status in ("completed", "success", True, "ok") or (res and "id" in res):
-                time.sleep(0.2)
+            if _is_owui_file_processed(res):
                 return
+        except RuntimeError:
+            raise
         except Exception:
             pass
-        time.sleep(0.2)
+        time.sleep(0.5)
 
 @with_retry(max_retries=4, backoff=1.0)
 def openwebui_attach_knowledge(
@@ -745,7 +979,16 @@ def openwebui_attach_knowledge(
     add_payload = {"file_id": file_id}
     if folder_id:
         add_payload["directory_id"] = folder_id
-    openwebui_request(add_url, api_key, method="POST", payload=add_payload)
+    for wait_attempt in range(5):
+        try:
+            openwebui_request(add_url, api_key, method="POST", payload=add_payload)
+            return
+        except urllib.error.HTTPError as e:
+            err_text = (e.msg or "").lower()
+            if e.code == 400 and ("not processed" in err_text or "file_not_processed" in err_text) and wait_attempt < 4:
+                time.sleep(1.0 * (wait_attempt + 1))
+                continue
+            raise
 
 def openwebui_move_knowledge_file(base_url: str, api_key: str, knowledge_id: str, file_id: str, directory_id: Optional[str]):
     if not file_id:
@@ -941,34 +1184,67 @@ def sync_one_page(
     target_folder_id: Optional[str],
     dir_id_to_rename: Optional[str],
     dry_run: bool,
-    parent_only_moved: bool = False
+    parent_only_moved: bool = False,
+    synced_cache: Optional[SyncedBlockCache] = None
 ) -> dict:
     title = info["title"]
     last_edited = info["last_edited_time"]
     filename = info.get("filename", f"{info['clean_title']}.md")
+    has_synced_blocks = bool(info.get("has_synced_blocks"))
 
     old_filename = stored_item.get("filename") if stored_item else None
     is_renamed = bool(old_filename and old_filename != filename)
 
-    # Incremental check
-    if stored_item and not is_renamed and not parent_only_moved:
-        stored_time = stored_item.get("last_edited_time")
-        if stored_time == last_edited:
+    # Incremental fast-skip for pages without synced blocks (once content_hash is populated)
+    if stored_item and not is_renamed and not parent_only_moved and not has_synced_blocks:
+        if stored_item.get("last_edited_time") == last_edited and stored_item.get("content_hash"):
             log.debug(f"[Skip] Unchanged: {filename} ({pid})")
             return {"pid": pid, "skipped": True}
 
     page_obj = info.get("page_obj", {})
     prop_md = page_properties_to_md(page_obj)
 
-    blocks = fetch_block_children(pid, config.notion_api_key)
-    raw_body = blocks_to_md(blocks, config.notion_api_key, config.excluded_block_types)
+    blocks = info.get("top_blocks")
+    if blocks is None:
+        blocks = fetch_block_children(pid, config.notion_api_key)
+    raw_body = blocks_to_md(
+        blocks,
+        config.notion_api_key,
+        config.excluded_block_types,
+        toggle_prefixes=config.blacklist_toggle_prefixes,
+        synced_cache=synced_cache
+    )
     
     full_body = prop_md + raw_body
     if not full_body.strip():
         full_body = "*(頁面無內文 / Empty Page Content)*\n"
         
     md_content = f"# {title}\n\n" + full_body
-    new_size = len(md_content.encode("utf-8"))
+    content_bytes = md_content.encode("utf-8")
+    new_size = len(content_bytes)
+    new_hash = hashlib.sha256(content_bytes).hexdigest()
+
+    # Content-hash skip check (catches unchanged synced_block pages, metadata-only edits, and first-run hash backfill)
+    if stored_item and not is_renamed and not parent_only_moved:
+        old_hash = stored_item.get("content_hash")
+        old_size = stored_item.get("content_size")
+        old_fid = stored_item.get("openwebui_file_id")
+        has_valid_remote = bool(old_fid or not (config.openwebui_api_key and config.knowledge_base_id))
+        if has_valid_remote and ((old_hash and old_hash == new_hash) or (not old_hash and old_size == new_size and stored_item.get("last_edited_time") == last_edited)):
+            if stored_item.get("last_edited_time") != last_edited or not old_hash:
+                return {
+                    "pid": pid,
+                    "state_only": True,
+                    "stored_entry": {
+                        **stored_item,
+                        "last_edited_time": last_edited,
+                        "content_size": new_size,
+                        "content_hash": new_hash,
+                        "parent_page_id": info.get("parent_page_id")
+                    }
+                }
+            log.debug(f"[Skip] Content hash unchanged: {filename} ({pid})")
+            return {"pid": pid, "skipped": True}
 
     if is_renamed:
         log.info(f"[Rename] Page renamed: '{old_filename}' -> '{filename}' ({pid})...")
@@ -983,45 +1259,45 @@ def sync_one_page(
             )
             log.info(f"  -> Renamed Open WebUI Directory: {info['clean_title']} (Dir ID: {dir_id_to_rename}, parent: {target_folder_id})")
     else:
-        log.info(f"[Sync] Processing: {filename} ({pid})...")
+        log.info(f"[Sync] Processing: {filename} ({pid}, {new_size / 1024:.1f} KB)...")
 
-    # Cleanup old Open WebUI file if exists
     old_file_id = stored_item.get("openwebui_file_id") if stored_item else None
-    if old_file_id and config.openwebui_api_key and config.knowledge_base_id:
-        if dry_run:
-            log.info(f"  [Dry-Run] Would delete old Open WebUI file ID: {old_file_id}")
-        else:
-            openwebui_remove_knowledge(config.openwebui_base_url, config.openwebui_api_key, config.knowledge_base_id, old_file_id)
-            openwebui_delete_file(config.openwebui_base_url, config.openwebui_api_key, old_file_id)
-
-    # Upload new file
     new_file_id = ""
     if config.openwebui_api_key and config.knowledge_base_id:
         if dry_run:
-            log.info(f"  [Dry-Run] Would upload {filename} and attach to KB (Folder: {target_folder_id})")
+            if old_file_id:
+                log.info(f"  [Dry-Run] Would delete old Open WebUI file ID: {old_file_id}")
+            log.info(f"  [Dry-Run] Would upload {filename} ({new_size} B) and attach to KB (Folder: {target_folder_id})")
         else:
+            # Upload new file BEFORE deleting old file so upload failures never wipe out existing KB data
             new_file_id = openwebui_upload_file(config.openwebui_base_url, config.openwebui_api_key, filename, md_content)
-            if new_file_id:
-                try:
-                    openwebui_attach_knowledge(
-                        config.openwebui_base_url,
-                        config.openwebui_api_key,
-                        config.knowledge_base_id,
-                        new_file_id,
-                        folder_id=target_folder_id
-                    )
-                    if target_folder_id:
-                        log.info(f"  -> Uploaded & Attached to Folder '{target_folder_id}': {filename} (File ID: {new_file_id})")
-                    else:
-                        log.info(f"  -> Uploaded & Attached to Root: {filename} (File ID: {new_file_id})")
-                except Exception as attach_err:
-                    log.warning(f"Failed to attach {filename} ({new_file_id}) to Knowledge Base: {attach_err}")
+            if not new_file_id:
+                raise RuntimeError(f"Open WebUI returned empty file_id when uploading {filename}")
+            if old_file_id:
+                openwebui_remove_knowledge(config.openwebui_base_url, config.openwebui_api_key, config.knowledge_base_id, old_file_id)
+                openwebui_delete_file(config.openwebui_base_url, config.openwebui_api_key, old_file_id)
+            try:
+                openwebui_attach_knowledge(
+                    config.openwebui_base_url,
+                    config.openwebui_api_key,
+                    config.knowledge_base_id,
+                    new_file_id,
+                    folder_id=target_folder_id
+                )
+                if target_folder_id:
+                    log.info(f"  -> Uploaded & Attached to Folder '{target_folder_id}': {filename} (File ID: {new_file_id})")
+                else:
+                    log.info(f"  -> Uploaded & Attached to Root: {filename} (File ID: {new_file_id})")
+            except Exception:
+                openwebui_delete_file(config.openwebui_base_url, config.openwebui_api_key, new_file_id)
+                raise
 
     stored_entry = {
         "title": title,
         "filename": filename,
         "last_edited_time": last_edited,
         "content_size": new_size,
+        "content_hash": new_hash,
         "openwebui_file_id": new_file_id,
         "parent_page_id": info.get("parent_page_id")
     }
@@ -1077,6 +1353,7 @@ def sync(config: Optional[Config] = None, dry_run: bool = False, workers: int = 
 
     # Phase B: Parallel sync of pages using ThreadPoolExecutor
     log.info(f"[3/5] Syncing pages using {workers} parallel worker(s)...")
+    synced_cache = SyncedBlockCache()
     page_tasks = []
     for pid, info in discovered.items():
         stored_item = stored_pages.get(pid)
@@ -1091,7 +1368,7 @@ def sync(config: Optional[Config] = None, dry_run: bool = False, workers: int = 
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
             future_to_pid = {
                 executor.submit(
-                    sync_one_page, pid, info, config, stored_item, target_folder_id, dir_id_to_rename, dry_run, parent_only_moved
+                    sync_one_page, pid, info, config, stored_item, target_folder_id, dir_id_to_rename, dry_run, parent_only_moved, synced_cache
                 ): pid
                 for pid, info, stored_item, target_folder_id, dir_id_to_rename, parent_only_moved in page_tasks
             }
@@ -1105,7 +1382,7 @@ def sync(config: Optional[Config] = None, dry_run: bool = False, workers: int = 
     else:
         for pid, info, stored_item, target_folder_id, dir_id_to_rename, parent_only_moved in page_tasks:
             try:
-                res = sync_one_page(pid, info, config, stored_item, target_folder_id, dir_id_to_rename, dry_run, parent_only_moved)
+                res = sync_one_page(pid, info, config, stored_item, target_folder_id, dir_id_to_rename, dry_run, parent_only_moved, synced_cache)
                 results.append(res)
             except Exception as e:
                 log.error(f"[Error] Syncing page {pid} failed: {e}")
@@ -1115,6 +1392,10 @@ def sync(config: Optional[Config] = None, dry_run: bool = False, workers: int = 
         pid = res["pid"]
         if res.get("skipped"):
             skipped_count += 1
+            continue
+        if res.get("state_only"):
+            skipped_count += 1
+            stored_pages[pid] = res["stored_entry"]
             continue
         if res.get("updated"):
             updated_count += 1
@@ -1266,6 +1547,74 @@ def run_self_tests():
     compiled = blocks_to_md(sample_blocks, "dummy_key", [])
     assert "# Heading 1" in compiled
     assert "Normal text" in compiled
+
+    # Test 9: Trash_ toggle & toggleable heading filtering
+    trash_blocks = [
+        {"type": "toggle", "has_children": True, "toggle": {"rich_text": [{"plain_text": "Trash_old_draft", "type": "text"}]}},
+        {"type": "heading_2", "has_children": True, "heading_2": {"is_toggleable": True, "rich_text": [{"plain_text": "Trash_03_v1", "type": "text"}]}},
+        {"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "Keep me", "type": "text"}]}}
+    ]
+    filtered_md = blocks_to_md(trash_blocks, "dummy_key", [], toggle_prefixes=["Trash_"])
+    assert "Trash_old_draft" not in filtered_md
+    assert "Trash_03_v1" not in filtered_md
+    assert "Keep me" in filtered_md
+
+    disc_sub, has_sync = _scan_block_list(trash_blocks, "dummy_key", [], ["Trash_"])
+    assert disc_sub == [] and has_sync is False
+
+    # Test 10: SyncedBlockCache deduplication, 404 frontend warning & 500 propagation
+    fetch_calls = []
+    def fake_fetch(bid, _key):
+        fetch_calls.append(bid)
+        if bid == "missing-block":
+            raise urllib.error.HTTPError("http://x", 404, "Not Found", {}, None)
+        if bid == "server-err":
+            raise urllib.error.HTTPError("http://x", 500, "Internal Error", {}, None)
+        return [{"type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "Synced story body", "type": "text"}]}}]
+
+    sb_cache = SyncedBlockCache(fetch_fn=fake_fetch)
+    sb_ref_a = [{"type": "synced_block", "id": "ref-1", "synced_block": {"synced_from": {"block_id": "orig-1234"}}}]
+    sb_ref_b = [{"type": "synced_block", "id": "orig-1234", "synced_block": {"synced_from": None}}]
+    assert "Synced story body" in blocks_to_md(sb_ref_a, "k", [], synced_cache=sb_cache)
+    assert "Synced story body" in blocks_to_md(sb_ref_b, "k", [], synced_cache=sb_cache)
+    assert len(fetch_calls) == 1  # Shared across both pages
+
+    sb_404 = [{"type": "synced_block", "id": "r2", "synced_block": {"synced_from": {"block_id": "missing-block"}}}]
+    warn_md = blocks_to_md(sb_404, "k", [], synced_cache=sb_cache)
+    assert "同步區塊讀取失敗" in warn_md and "404" in warn_md
+
+    sb_500 = [{"type": "synced_block", "id": "r3", "synced_block": {"synced_from": {"block_id": "server-err"}}}]
+    raised_500 = False
+    try:
+        blocks_to_md(sb_500, "k", [], synced_cache=sb_cache)
+    except urllib.error.HTTPError as e:
+        raised_500 = (e.code == 500)
+    assert raised_500 is True
+
+    # Test 11: Synced block page re-syncs via content_hash even when last_edited_time is unchanged
+    p_info = {
+        "title": "Act 1",
+        "clean_title": "Act 1",
+        "filename": "Act 1.md",
+        "last_edited_time": "2026-01-01T00:00:00.000Z",
+        "has_synced_blocks": True,
+        "top_blocks": sb_ref_a,
+        "page_obj": {"properties": {}}
+    }
+    dry_cfg = Config(notion_api_key="k", notion_root_page_id="r", openwebui_api_key="", knowledge_base_id="")
+    stale_stored = {
+        "title": "Act 1",
+        "filename": "Act 1.md",
+        "last_edited_time": "2026-01-01T00:00:00.000Z",
+        "content_size": 10,
+        "content_hash": "old_stale_hash",
+        "openwebui_file_id": ""
+    }
+    res_updated = sync_one_page("act1", p_info, dry_cfg, stale_stored, None, None, dry_run=True, synced_cache=sb_cache)
+    assert res_updated.get("updated") is True
+    fresh_stored = res_updated["stored_entry"]
+    res_skipped = sync_one_page("act1", p_info, dry_cfg, fresh_stored, None, None, dry_run=True, synced_cache=sb_cache)
+    assert res_skipped.get("skipped") is True
 
     log.info("All self-tests passed successfully!")
 

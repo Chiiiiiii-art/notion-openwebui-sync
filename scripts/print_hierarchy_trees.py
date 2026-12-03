@@ -82,14 +82,24 @@ def query_db_pages(db_id):
     return pages
 
 def scan_blocks(block_id):
+    excluded_types = config.get("excluded_block_types", [])
+    toggle_prefixes = config.get("blacklist_toggle_prefixes", ["Trash_"])
     items = []
     for b in get_block_children(block_id):
         btype = b.get("type")
+        if not btype or btype in excluded_types:
+            continue
+        is_toggle = btype == "toggle" or (btype in ("heading_1", "heading_2", "heading_3") and (b.get(btype) or {}).get("is_toggleable"))
+        if is_toggle and toggle_prefixes:
+            rt = (b.get(btype) or {}).get("rich_text", [])
+            txt = "".join(t.get("plain_text", "") for t in rt if isinstance(t, dict)).strip()
+            if any(txt.startswith(p) for p in toggle_prefixes if p):
+                continue
         if btype == "child_page":
             items.append({"type": "page", "id": b.get("id")})
         elif btype == "child_database":
             items.append({"type": "database", "id": b.get("id")})
-        elif b.get("has_children") and btype not in ("synced_block", "child_page", "child_database"):
+        elif b.get("has_children") and btype not in ("synced_block", "child_page", "child_database", "table"):
             items.extend(scan_blocks(b.get("id")))
     return items
 
